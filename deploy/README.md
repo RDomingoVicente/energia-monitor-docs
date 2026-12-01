@@ -32,19 +32,19 @@ El contenedor lee `server.crt` y `server.key` de
 corre como el usuario `app` de la imagen, UID/GID **10001**. El directorio está
 en `.gitignore`.
 
-Primera vez, como root en el NAS, con el certificado y la clave del nombre del
-tailnet (los que genera `tailscale cert rdv-nas.tail1aac93.ts.net` o el script
-`/volume1/scripts/renew-ts-cert.sh`):
+Primera vez, como root en el NAS. Como en `renew-ts-cert.sh`, `tailscale cert`
+escribe el certificado vigente en un directorio temporal y de ahí se instala con
+su dueño y sus permisos:
 
 ```sh
 cd /volume1/docker/energia-monitor
 mkdir -p certs
-cp <origen>/rdv-nas.tail1aac93.ts.net.crt certs/server.crt
-cp <origen>/rdv-nas.tail1aac93.ts.net.key certs/server.key
-chown -R 10001:10001 certs
-chmod 0750 certs
-chmod 0444 certs/server.crt
-chmod 0400 certs/server.key
+T=$(mktemp -d)
+/var/packages/Tailscale/target/bin/tailscale cert --cert-file $T/c.crt --key-file $T/c.key rdv-nas.tail1aac93.ts.net
+install -m 0444 -o 10001 -g 10001 $T/c.crt certs/server.crt
+install -m 0400 -o 10001 -g 10001 $T/c.key certs/server.key
+rm -rf $T
+chown 10001:10001 certs && chmod 0750 certs
 ```
 
 La clave solo la puede leer el UID 10001. Si el servicio no la puede leer, no
@@ -53,11 +53,21 @@ arranca (`formulario sin arrancar: no se puede cargar ...` en
 
 ### Renovación
 
-El script de renovación (fuera del repositorio) copia los ficheros nuevos con:
+tailscaled renueva el certificado por su cuenta. `/volume1/scripts/renew-ts-cert.sh`,
+que está fuera del repositorio y se lanza desde el Programador de tareas de DSM, lo
+propaga a cada servicio. Para este, con:
 
 ```sh
 deploy_ct /volume1/docker/energia-monitor/certs energia-formulario
 ```
+
+Esa línea no estuvo en el script hasta el 30/11/2026: antes de esa fecha, el
+certificado del formulario no se renovaba solo. `deploy_ct` copia los ficheros si el
+certificado ha cambiado, conservando el dueño y los permisos de los que ya hay, y
+reinicia el contenedor. Al final, el script comprueba que el contenedor sirve el
+certificado desplegado. Lo hace por su IP de la red de Docker y el puerto 8443, porque
+desde el propio NAS el 8421 publicado en la IP del tailnet no responde. El script está
+versionado en el repo `homelab/nas-scripts`.
 
 `energia-formulario` es el `container_name` fijo del servicio. El servidor
 recarga el certificado en cuanto cambian los ficheros (no hace falta reiniciar;
@@ -176,10 +186,13 @@ caídos.
 
 Instalación, como root en el NAS, desde /volume1/docker/energia-monitor:
 
-1. Copiar `deploy/vigilancia.sh` junto al `docker-compose.yml` y crear el
-   directorio del estado, del usuario de la imagen:
+1. Copiar `deploy/docker-compose.yml` de la versión desplegada (v0.8.0 o
+   posterior: trae el servicio `vigilancia`; sin él, «no such service:
+   vigilancia») y `deploy/vigilancia.sh` junto a él, y crear el directorio
+   del estado, del usuario de la imagen:
 
    ```sh
+   docker compose --profile vigilancia config --services | grep -x vigilancia   # debe imprimirlo
    chmod 755 vigilancia.sh
    mkdir -p vigilancia && chown 10001:10001 vigilancia && chmod 750 vigilancia
    ```
@@ -231,7 +244,10 @@ muestreo, se pierde lo que cargue mientras):
    `docker compose exec db sh -c 'createdb -U energia -T template0 energia_verif && pg_restore -U energia -d energia_verif --no-owner --no-privileges /tmp/verif.dump && psql -U energia -d energia_verif -Atc "SELECT max(version) FROM schema_migrations" && dropdb -U energia energia_verif && rm /tmp/verif.dump && echo VERIFICADO'`.
    Con `-T template0`: si `template1` tuviera la colación desfasada (abajo),
    `createdb` sin él falla.
-3. `COLLECTOR_TAG=vX.Y.Z` en `.env`, `docker compose pull`,
+3. Si `deploy/docker-compose.yml` ha cambiado desde la versión anterior
+   (`git diff vA.B.C vX.Y.Z -- deploy/docker-compose.yml`), copiarlo antes
+   (v0.8.0 añade el servicio `vigilancia`).
+   `COLLECTOR_TAG=vX.Y.Z` en `.env`, `docker compose pull`,
    `docker compose run --rm --no-deps collector python -m energia_monitor migrar`
    y `docker compose up -d`.
 
